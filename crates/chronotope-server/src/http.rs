@@ -14,6 +14,9 @@
 //! （公開情報のみ・proposed でしか書けない・会話履歴は記録できない）として扱う。
 //! `x-chronotope-on-behalf-of` は、所有者から委任されたエージェントが所有者の非公開データ
 //! （会話履歴など）を扱うためのもので、ゲートウェイが委任を確認したときだけ付ける。
+//!
+//! 別のプログラムの中で動かすときは、[`router`] と [`spawn_materializer`] を使う。
+//! 待ち受けと止め方は呼び出し側が決める。
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -29,7 +32,8 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
-type Shared = Arc<RwLock<KnowledgeBase>>;
+/// ハンドラと Materializer が共有する KnowledgeBase。
+pub type Shared = Arc<RwLock<KnowledgeBase>>;
 
 struct ApiError(Error);
 
@@ -154,16 +158,17 @@ async fn materialize(State(kb): State<Shared>) -> Result<impl IntoResponse, ApiE
     Ok(Json(json!({ "processed": n })))
 }
 
-pub async fn serve(kb: KnowledgeBase, addr: &str, interval_ms: u64, max_body_bytes: usize) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let batch = kb.config().materialize_batch;
-    let shared: Shared = Arc::new(RwLock::new(kb));
-    let bg = shared.clone();
-    // 結果整合: 書き込みは無効化キューに積むだけで、ここで少しずつ Projection を更新する。
+/// `shared` に少しずつ Projection を反映するタスクを、今の tokio ランタイムで動かす。
+///
+/// 結果整合: 書き込みは無効化キューに積むだけで、ここで `interval_ms` ごとに
+/// `materialize_batch` 件ずつ更新する。止めるときは返したハンドルを `abort` する。
+pub fn spawn_materializer(shared: Shared, interval_ms: u64) -> tokio::task::JoinHandle<()> {
+    let batch = shared.read().config().materialize_batch;
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(interval_ms.max(10)));
         loop {
             tick.tick().await;
-            let kb = bg.clone();
+            let kb = shared.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let mut kb = kb.write();
                 kb.materialize(batch)
@@ -180,8 +185,12 @@ pub async fn serve(kb: KnowledgeBase, addr: &str, interval_ms: u64, max_body_byt
                 Err(e) => tracing::error!(error = %e, "materializer panicked"),
             }
         }
-    });
-    let app = Router::new()
+    })
+}
+
+/// Agent API の全ルート。リクエスト本文は `max_body_bytes` まで受け付ける。
+pub fn router(shared: Shared, max_body_bytes: usize) -> Router {
+    Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/query", post(query))
         .route("/v1/write", post(write))
@@ -192,7 +201,14 @@ pub async fn serve(kb: KnowledgeBase, addr: &str, interval_ms: u64, max_body_byt
         .route("/v1/ingest/text", post(ingest_text))
         // 大きなツール結果・添付も 1 イベントとして受け付ける（読み出しはページ単位）。
         .layer(DefaultBodyLimit::max(max_body_bytes))
-        .with_state(shared);
+        .with_state(shared)
+}
+
+/// `addr` で待ち受け、Ctrl-C で止まる。
+pub async fn serve(kb: KnowledgeBase, addr: &str, interval_ms: u64, max_body_bytes: usize) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let shared: Shared = Arc::new(RwLock::new(kb));
+    spawn_materializer(shared.clone(), interval_ms);
+    let app = router(shared, max_body_bytes);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "chronotope agent API listening");
     axum::serve(listener, app)

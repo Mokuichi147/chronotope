@@ -2,7 +2,8 @@
 
 mod bench;
 mod demo;
-mod http;
+
+use chronotope_server::http;
 
 use chronotope_core::BranchId;
 use chronotope_core::model::Principal;
