@@ -56,6 +56,10 @@ pub struct KnowledgeBase {
     pub(crate) embedder: Box<dyn Embedder>,
     pub(crate) config: KbConfig,
     clock: Box<dyn Fn() -> Tick + Send + Sync>,
+    /// ディレクトリ上の KB の `lock` ファイル。同じディレクトリを開いたプロセスどうしで、書き込みを順番にする。
+    lock: Option<std::fs::File>,
+    /// `lock` を取っている間は true（書き込みの中から書き込みを呼んでも取り直さない）。
+    locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,6 +94,8 @@ impl KnowledgeBase {
             embedder: Box::new(HashingEmbedder::default()),
             config,
             clock: Box::new(Tick::now),
+            lock: None,
+            locked: false,
         }
     }
 
@@ -101,22 +107,76 @@ impl KnowledgeBase {
     }
 
     /// ディレクトリ上の KB を開く（Revision ログを再生して状態を復元する）。
+    ///
+    /// 同じディレクトリは複数のプロセスが同時に開ける。書き込みはディレクトリの `lock` ファイルで順番にし、
+    /// 書く前にほかのプロセスが追記した Revision を取り込む。読み込みの前に取り込むには [`Self::refresh`] を呼ぶ。
     pub fn open(dir: &Path, config: KbConfig) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|e| Error::Storage(e.to_string()))?;
+        let io = |e: std::io::Error| Error::Storage(format!("lock {}: {e}", dir.display()));
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock")).map_err(io)?;
+        // ログの末尾の修復と最初の語彙の登録は、ほかのプロセスが書いていない間に行う。
+        lock.lock().map_err(io)?;
+        let opened = Self::open_locked(dir, config);
+        lock.unlock().map_err(io)?;
+        let mut kb = opened?;
+        kb.lock = Some(lock);
+        Ok(kb)
+    }
+
+    fn open_locked(dir: &Path, config: KbConfig) -> Result<Self> {
         let log = JsonlLog::open(&dir.join("revisions.jsonl"), config.fsync)?;
-        let revisions = log.read_all()?;
         let objects = Arc::new(FsObjectStore::with_fsync(dir.join("objects"), config.fsync)?);
         let vault = KeyVault::open(dir.join("keys.json"))?;
         let mut kb = Self::with_parts(Box::new(log), objects, vault, config);
-        if revisions.is_empty() {
+        let replayed = kb.catch_up()?;
+        if replayed == 0 {
             kb.bootstrap()?;
         } else {
-            for rev in &revisions {
-                kb.apply_revision(rev);
-            }
-            tracing::info!(revisions = revisions.len(), "replayed revision log");
+            tracing::info!(revisions = replayed, "replayed revision log");
         }
         Ok(kb)
+    }
+
+    /// ほかのプロセスが同じディレクトリへ書いた Revision を取り込む。取り込んだ数を返す。
+    /// 書き込み（[`Self::commit`]・`write`）は自分で取り込むので、読み込みの前に呼ぶ。新しい Revision が無ければすぐ戻る。
+    pub fn refresh(&mut self) -> Result<usize> {
+        if !self.log.has_new() {
+            return Ok(0);
+        }
+        self.exclusive(|_| Ok(())).map(|(n, ())| n)
+    }
+
+    /// [`Self::refresh`] で取り込むものがありそうか。読み込みの共有ロックの下で確かめ、要るときだけ排他して取り込むために使う。
+    pub fn has_updates(&self) -> bool {
+        self.log.has_new()
+    }
+
+    /// 保存先のロックを取り、ほかのプロセスの Revision を取り込んでから `f` を実行する。
+    /// すでにロックの中なら、そのまま実行する。戻り値の 1 つ目は取り込んだ Revision の数。
+    pub(crate) fn exclusive<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<(usize, T)> {
+        if self.locked || self.lock.is_none() {
+            return Ok((0, f(self)?));
+        }
+        let io = |e: std::io::Error| Error::Storage(format!("lock: {e}"));
+        self.lock.as_ref().expect("checked above").lock().map_err(io)?;
+        self.locked = true;
+        let result = self.catch_up().and_then(|n| Ok((n, f(self)?)));
+        self.locked = false;
+        self.lock.as_ref().expect("checked above").unlock().map_err(io)?;
+        result
+    }
+
+    /// ログに後から追記された Revision を適用する。鍵はその Revision より先に保存されているので、先に読み直す。
+    fn catch_up(&mut self) -> Result<usize> {
+        let revisions = self.log.read_new()?;
+        if revisions.is_empty() {
+            return Ok(0);
+        }
+        self.vault.reload()?;
+        for rev in &revisions {
+            self.apply_revision(rev);
+        }
+        Ok(revisions.len())
     }
 
     pub fn set_clock(&mut self, f: impl Fn() -> Tick + Send + Sync + 'static) {
@@ -212,14 +272,18 @@ impl KnowledgeBase {
     }
 
     /// ID を事前に決めた Revision をコミットする（Command 内の created_revision と一致させるため）。
-    pub fn commit_prepared(&mut self, mut rev: Revision) -> Result<RevisionHeader> {
+    pub fn commit_prepared(&mut self, rev: Revision) -> Result<RevisionHeader> {
         if rev.commands.is_empty() {
             return Err(Error::invalid("empty revision"));
         }
-        rev.seq = self.store.head_seq + 1;
-        self.log.append(&rev)?;
-        self.apply_revision(&rev);
-        Ok(rev.header())
+        self.exclusive(|kb| {
+            let mut rev = rev;
+            rev.seq = kb.store.head_seq + 1;
+            kb.log.append(&rev)?;
+            kb.apply_revision(&rev);
+            Ok(rev.header())
+        })
+        .map(|(_, header)| header)
     }
 
     fn apply_revision(&mut self, rev: &Revision) {

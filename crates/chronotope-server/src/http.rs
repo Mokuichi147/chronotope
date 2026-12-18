@@ -77,10 +77,18 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, Error> + Send
     tokio::task::spawn_blocking(f).await.map_err(|e| ApiError(Error::Storage(format!("worker panicked: {e}"))))?.map_err(ApiError)
 }
 
+/// 読み込み用のロック。同じディレクトリへほかのプロセスが書いていれば、先に取り込む。
+fn read_fresh(kb: &Shared) -> Result<parking_lot::RwLockReadGuard<'_, KnowledgeBase>, Error> {
+    if kb.read().has_updates() {
+        kb.write().refresh()?;
+    }
+    Ok(kb.read())
+}
+
 async fn query(State(kb): State<Shared>, headers: HeaderMap, body: String) -> Result<impl IntoResponse, ApiError> {
     let p = principal(&headers);
     let req: QueryRequest = serde_json::from_str(&body).map_err(|e| ApiError(Error::invalid(format!("query: {e}"))))?;
-    let r = blocking(move || kb.read().query(&p, &req)).await?;
+    let r = blocking(move || read_fresh(&kb)?.query(&p, &req)).await?;
     Ok(Json(r))
 }
 
@@ -94,7 +102,7 @@ async fn write(State(kb): State<Shared>, headers: HeaderMap, body: String) -> Re
 async fn resource(State(kb): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
     let p = principal(&headers);
     let body = json!({ "op": "lookup", "id": id, "budget_ms": 50 }).to_string();
-    let r = blocking(move || kb.read().query_json(&p, &body)).await?;
+    let r = blocking(move || read_fresh(&kb)?.query_json(&p, &body)).await?;
     Ok(Json(r))
 }
 
@@ -113,7 +121,7 @@ fn branch_of(kb: &KnowledgeBase, b: &Option<String>) -> Result<BranchId, Error> 
 
 async fn freshness(State(kb): State<Shared>, Query(q): Query<BranchParam>) -> Result<impl IntoResponse, ApiError> {
     let r = blocking(move || {
-        let kb = kb.read();
+        let kb = read_fresh(&kb)?;
         kb.freshness(branch_of(&kb, &q.branch)?)
     })
     .await?;
@@ -122,7 +130,7 @@ async fn freshness(State(kb): State<Shared>, Query(q): Query<BranchParam>) -> Re
 
 async fn export_rdf(State(kb): State<Shared>, Query(q): Query<BranchParam>) -> Result<impl IntoResponse, ApiError> {
     let r = blocking(move || {
-        let kb = kb.read();
+        let kb = read_fresh(&kb)?;
         kb.export_ntriples(branch_of(&kb, &q.branch)?)
     })
     .await?;
@@ -145,7 +153,7 @@ async fn ingest_text(State(kb): State<Shared>, headers: HeaderMap, body: String)
     let r = blocking(move || {
         let x = match req.extraction {
             Some(x) => x,
-            None => chronotope_extract::RuleExtractor::from_kb(&kb.read()).extract(&req.document),
+            None => chronotope_extract::RuleExtractor::from_kb(&*read_fresh(&kb)?).extract(&req.document),
         };
         chronotope_extract::ingest(&mut kb.write(), &p, &req.document, &x, &chronotope_extract::IngestOptions { dry_run: req.dry_run })
     })
@@ -171,6 +179,8 @@ pub fn spawn_materializer(shared: Shared, interval_ms: u64) -> tokio::task::Join
             let kb = shared.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let mut kb = kb.write();
+                // 同じディレクトリへほかのプロセスが書いた分も、ここで取り込んで反映する。
+                kb.refresh()?;
                 kb.materialize(batch)
             })
             .await;
