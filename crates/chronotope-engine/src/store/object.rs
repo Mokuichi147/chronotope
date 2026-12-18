@@ -78,7 +78,8 @@ impl ObjectStore for FsObjectStore {
         let dir = p.parent().expect("object path has a parent");
         std::fs::create_dir_all(dir).map_err(|e| Error::Storage(e.to_string()))?;
         let io = |e: std::io::Error| Error::Storage(e.to_string());
-        let tmp = p.with_extension("tmp");
+        // 同じオブジェクトをほかのプロセスが同時に書いても、互いの書きかけを置かないよう名前を分ける。
+        let tmp = p.with_extension(format!("tmp-{}", std::process::id()));
         {
             let mut f = std::fs::File::create(&tmp).map_err(io)?;
             std::io::Write::write_all(&mut f, bytes).map_err(io)?;

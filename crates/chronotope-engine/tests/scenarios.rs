@@ -1158,3 +1158,65 @@ fn history_search_by_time_expression_in_a_local_calendar() {
     assert!(err(json!({ "op": "history_search", "time": "そのうち" })).contains("could not be read as a period"));
     assert!(err(json!({ "op": "history_get", "event": "today", "calendar": "shire" })).contains("calendar"));
 }
+
+#[test]
+fn processes_share_one_directory() {
+    let dir = std::env::temp_dir().join(format!("chronotope-shared-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let alice = user("alice");
+    let text = |kb: &KnowledgeBase, id: &str| hq(kb, &alice, json!({ "op": "history_get", "event": id }))["content"]["text"].clone();
+    // 2 つのプロセスが同じディレクトリを開いている。語彙の登録は最初の 1 回だけ。
+    let mut a = KnowledgeBase::open(&dir, KbConfig::default()).unwrap();
+    let mut b = KnowledgeBase::open(&dir, KbConfig::default()).unwrap();
+    record(&mut a, &alice, vec![event("e1", "c1", 1, "message", "human", "A が書いた")]);
+    // 書き込みは、ほかのプロセスの書き込みを取り込んでから検証する。
+    record(&mut b, &alice, vec![event("e2", "c1", 2, "message", "human", "B が書いた")]);
+    assert_eq!(text(&b, "e1"), "A が書いた");
+    // 読み込みの前は refresh で取り込む。
+    assert!(a.has_updates());
+    assert_eq!(a.refresh().unwrap(), 1);
+    assert!(!a.has_updates());
+    assert_eq!(text(&a, "e2"), "B が書いた");
+    // 片方で作った鍵で、もう片方が暗号化し、最初の方が復号できる。
+    let key = w(&mut a, &alice, json!({ "op": "create_key" }))["key_id"].as_str().unwrap().to_string();
+    let mut secret = event("e3", "c1", 3, "message", "human", "鍵で守る本文");
+    secret["encrypt_with"] = json!(key);
+    record(&mut b, &alice, vec![secret]);
+    a.refresh().unwrap();
+    assert_eq!(text(&a, "e3"), "鍵で守る本文");
+    // 同時に書いても、記録の通番は重ならず、どちらの書き込みも残る。
+    let writers: Vec<_> = (0..2)
+        .map(|t| {
+            let (dir, alice) = (dir.clone(), alice.clone());
+            std::thread::spawn(move || {
+                let mut kb = KnowledgeBase::open(&dir, KbConfig::default()).unwrap();
+                for i in 0..10 {
+                    record(&mut kb, &alice, vec![event(&format!("t{t}-{i}"), &format!("thread-{t}"), i + 1, "message", "human", "並行")]);
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    let seqs: Vec<u64> = std::fs::read_to_string(dir.join("revisions.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+    // 書き込み途中で落ちたプロセスの書きかけの行は、開いたままのハンドルが次に書くときに切り捨てる。
+    let mut torn = std::fs::OpenOptions::new().append(true).open(dir.join("revisions.jsonl")).unwrap();
+    std::io::Write::write_all(&mut torn, br#"{"id":"rev_0192","seq":"#).unwrap();
+    drop(torn);
+    record(&mut a, &alice, vec![event("e4", "c1", 4, "message", "human", "落ちた後")]);
+    b.refresh().unwrap();
+    assert_eq!(text(&b, "e4"), "落ちた後");
+    drop((a, b));
+    let kb = KnowledgeBase::open(&dir, KbConfig::default()).unwrap();
+    assert_eq!(text(&kb, "e4"), "落ちた後");
+    assert_eq!(text(&kb, "t0-9"), "並行");
+    assert_eq!(text(&kb, "t1-9"), "並行");
+    assert_eq!(text(&kb, "e3"), "鍵で守る本文");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

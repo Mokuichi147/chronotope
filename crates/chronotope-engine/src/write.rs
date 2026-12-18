@@ -817,7 +817,12 @@ impl KnowledgeBase {
 
     // ------------------------------------------------------------------ entry point
 
+    /// 書き込みを検証してコミットする。検証もほかのプロセスの書き込みを取り込んだ後の状態で行う（[`KnowledgeBase::open`]）。
     pub fn write(&mut self, p: &Principal, req: WriteRequest) -> Result<Json> {
+        self.exclusive(|kb| kb.write_locked(p, req)).map(|(_, out)| out)
+    }
+
+    fn write_locked(&mut self, p: &Principal, req: WriteRequest) -> Result<Json> {
         let rev = RevisionId::new();
         let mut batch = Batch::default();
         match req {

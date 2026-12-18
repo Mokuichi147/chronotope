@@ -21,23 +21,36 @@ impl KeyVault {
     }
 
     pub fn open(path: PathBuf) -> Result<Self> {
-        let mut v = KeyVault { path: Some(path.clone()), ..Default::default() };
-        if let Ok(bytes) = std::fs::read(&path) {
-            let m: HashMap<String, String> = serde_json::from_slice(&bytes).map_err(|e| Error::Storage(format!("key vault: {e}")))?;
-            for (k, hexkey) in m {
-                let id: KeyId = k.parse()?;
-                let raw = hex::decode(hexkey).map_err(|e| Error::Storage(e.to_string()))?;
-                let arr: [u8; 32] = raw.try_into().map_err(|_| Error::Storage("bad key length".into()))?;
-                v.keys.insert(id, arr);
-            }
-        }
+        let mut v = KeyVault { path: Some(path), ..Default::default() };
+        v.reload()?;
         Ok(v)
+    }
+
+    /// ファイルにある鍵を取り込む（同じ保存先を使うほかのプロセスが作った鍵）。破棄済みの鍵は取り込まない。
+    pub fn reload(&mut self) -> Result<()> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::Storage(format!("key vault: {e}"))),
+        };
+        let m: HashMap<String, String> = serde_json::from_slice(&bytes).map_err(|e| Error::Storage(format!("key vault: {e}")))?;
+        for (k, hexkey) in m {
+            let id: KeyId = k.parse()?;
+            if self.shredded.contains(&id) {
+                continue;
+            }
+            let raw = hex::decode(hexkey).map_err(|e| Error::Storage(e.to_string()))?;
+            let arr: [u8; 32] = raw.try_into().map_err(|_| Error::Storage("bad key length".into()))?;
+            self.keys.insert(id, arr);
+        }
+        Ok(())
     }
 
     fn persist(&self) -> Result<()> {
         let Some(p) = &self.path else { return Ok(()) };
         let m: HashMap<String, String> = self.keys.iter().map(|(k, v)| (k.to_string(), hex::encode(v))).collect();
-        let tmp = p.with_extension("tmp");
+        let tmp = p.with_extension(format!("tmp-{}", std::process::id()));
         std::fs::write(&tmp, serde_json::to_vec(&m).unwrap_or_default()).map_err(|e| Error::Storage(e.to_string()))?;
         std::fs::rename(&tmp, p).map_err(|e| Error::Storage(e.to_string()))
     }
