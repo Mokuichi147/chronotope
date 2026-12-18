@@ -168,6 +168,7 @@ impl KnowledgeBase {
 
     /// ログに後から追記された Revision を適用する。鍵はその Revision より先に保存されているので、先に読み直す。
     fn catch_up(&mut self) -> Result<usize> {
+        self.log.repair()?;
         let revisions = self.log.read_new()?;
         if revisions.is_empty() {
             return Ok(0);

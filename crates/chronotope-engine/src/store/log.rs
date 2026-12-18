@@ -1,7 +1,7 @@
 use crate::command::Revision;
 use chronotope_core::{Error, Result};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub trait RevisionLog: Send + Sync {
@@ -15,6 +15,10 @@ pub trait RevisionLog: Send + Sync {
     /// `read_new` で読む Revision がありそうか（ファイルが伸びたか）。軽い確認だけで、読まない。
     fn has_new(&self) -> bool {
         false
+    }
+    /// 書き込み途中で落ちたプロセスが残した末尾の書きかけの行を直す。排他して、追記の前に呼ぶ。
+    fn repair(&mut self) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -39,7 +43,7 @@ impl RevisionLog for MemoryLog {
 /// （[`crate::KnowledgeBase`] が保存先のロックで行う）。追記は O_APPEND なので、ほかのプロセスが書いた後でも末尾に付く。
 pub struct JsonlLog {
     path: PathBuf,
-    writer: BufWriter<File>,
+    file: File,
     fsync: bool,
     /// ここまでのバイトは読み込み済み（自分の追記を含む）。
     offset: u64,
@@ -50,7 +54,7 @@ impl JsonlLog {
     pub fn open(path: &Path, fsync: bool) -> Result<Self> {
         recover_tail(path)?;
         let file = OpenOptions::new().create(true).append(true).open(path).map_err(|e| Error::Storage(format!("open {}: {e}", path.display())))?;
-        Ok(JsonlLog { path: path.to_path_buf(), writer: BufWriter::new(file), fsync, offset: 0 })
+        Ok(JsonlLog { path: path.to_path_buf(), file, fsync, offset: 0 })
     }
 
     fn len(&self) -> u64 {
@@ -86,13 +90,13 @@ fn recover_tail(path: &Path) -> Result<()> {
 
 impl RevisionLog for JsonlLog {
     fn append(&mut self, rev: &Revision) -> Result<()> {
-        let line = serde_json::to_string(rev).map_err(|e| Error::Storage(e.to_string()))?;
+        let mut line = serde_json::to_vec(rev).map_err(|e| Error::Storage(e.to_string()))?;
+        line.push(b'\n');
         let io = |e: std::io::Error| Error::Storage(format!("write {}: {e}", self.path.display()));
-        self.writer.write_all(line.as_bytes()).map_err(io)?;
-        self.writer.write_all(b"\n").map_err(io)?;
-        self.writer.flush().map_err(io)?;
+        // 1 行をまとめて書く（途中で失敗しても、書きかけはバッファに残らず、次の `repair` で直る）。
+        self.file.write_all(&line).map_err(io)?;
         if self.fsync {
-            self.writer.get_ref().sync_data().map_err(io)?;
+            self.file.sync_data().map_err(io)?;
         }
         // 自分の追記は適用済みなので、読み込み済みとして扱う（排他中なので、この間にほかのプロセスは書かない）。
         self.offset = self.len();
@@ -126,6 +130,25 @@ impl RevisionLog for JsonlLog {
 
     fn has_new(&self) -> bool {
         self.len() > self.offset
+    }
+
+    fn repair(&mut self) -> Result<()> {
+        let io = |e: std::io::Error| Error::Storage(format!("read {}: {e}", self.path.display()));
+        let mut file = match File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io(e)),
+        };
+        // ふだんは最後の 1 バイトを見るだけ。
+        if file.seek(SeekFrom::End(-1)).is_err() {
+            return Ok(());
+        }
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last).map_err(io)?;
+        if last[0] == b'\n' {
+            return Ok(());
+        }
+        recover_tail(&self.path)
     }
 
     fn read_all(&self) -> Result<Vec<Revision>> {

@@ -1205,8 +1205,16 @@ fn processes_share_one_directory() {
         .map(|line| serde_json::from_str::<Value>(line).unwrap()["seq"].as_u64().unwrap())
         .collect();
     assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+    // 書き込み途中で落ちたプロセスの書きかけの行は、開いたままのハンドルが次に書くときに切り捨てる。
+    let mut torn = std::fs::OpenOptions::new().append(true).open(dir.join("revisions.jsonl")).unwrap();
+    std::io::Write::write_all(&mut torn, br#"{"id":"rev_0192","seq":"#).unwrap();
+    drop(torn);
+    record(&mut a, &alice, vec![event("e4", "c1", 4, "message", "human", "落ちた後")]);
+    b.refresh().unwrap();
+    assert_eq!(text(&b, "e4"), "落ちた後");
     drop((a, b));
     let kb = KnowledgeBase::open(&dir, KbConfig::default()).unwrap();
+    assert_eq!(text(&kb, "e4"), "落ちた後");
     assert_eq!(text(&kb, "t0-9"), "並行");
     assert_eq!(text(&kb, "t1-9"), "並行");
     assert_eq!(text(&kb, "e3"), "鍵で守る本文");
