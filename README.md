@@ -19,7 +19,7 @@ Canonical Graph を検索エンジンとしては使わず、検索は必ず Pro
 | `crates/chronotope-core` | I/O を持たないドメインモデル。Resource / Assertion / Provenance / Identity / Revision / Work / Observation / Trajectory、時間モデル（パーサ・4 点境界・暦・Allen 代数・部分順序グラフ）、空間モデル（参照系・変換・距離）、ランキング方針、組み込み語彙 |
 | `crates/chronotope-engine` | Canonical ストア、Revision ログ（WAL）、Object Storage、crypto-shredding、Resolver / Materializer（無効化キュー）、Search Projection と索引（時間・空間・転置・全文・ベクトル）、Agent Query DSL、意味的書き込み API、RDF / SQL エクスポート |
 | `crates/chronotope-extract` | テキストからの抽出パイプライン（抽出の中間形式、規則ベースの日本語抽出器、既存 Resource との照合、書き込み API への変換） |
-| `crates/chronotope-server` | CLI（`serve` / `bench` / `demo` / `query` / `ingest-text` / `export-sql` / `export-rdf`）と HTTP Agent API |
+| `crates/chronotope-server` | CLI（`serve` / `bench` / `demo` / `query` / `ingest-text` / `export-sql` / `export-rdf`）と HTTP Agent API。別のプログラムの中で動かすときは、ライブラリの `http::router` と `http::spawn_materializer` を使う |
 | `sql/migrations` | PostgreSQL / Citus スキーマ（Expand → Migrate → Contract、RLS、分散キー設計） |
 
 ## 使い方
