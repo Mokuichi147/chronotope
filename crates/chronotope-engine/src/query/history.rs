@@ -161,7 +161,7 @@ fn owner_scope<'a>(ctx: &'a QCtx, owner: Option<&'a str>) -> &'a str {
     owner.unwrap_or_else(|| ctx.principal.owner_id())
 }
 
-fn visible(ctx: &QCtx, ev: &ConversationEvent) -> bool {
+pub(super) fn visible(ctx: &QCtx, ev: &ConversationEvent) -> bool {
     ctx.kb.store.sources.get(&ev.source).is_some_and(|s| ctx.principal.can_see(&s.visibility))
 }
 
@@ -211,7 +211,7 @@ fn event_json(ctx: &QCtx, display: &TimeDisplay, doc: u32, ev: &ConversationEven
 }
 
 /// イベントの原文（読めなければ理由）。
-fn event_content(ctx: &QCtx, ev: &ConversationEvent) -> Result<std::result::Result<Vec<u8>, Unindexed>> {
+pub(super) fn event_content(ctx: &QCtx, ev: &ConversationEvent) -> Result<std::result::Result<Vec<u8>, Unindexed>> {
     match ctx.kb.store.acquisitions.get(&ev.acquisition).and_then(|a| a.snapshot_ref.as_ref()) {
         Some(r) => ctx.kb.read_snapshot(r),
         None => Ok(Err(Unindexed::Missing)),
