@@ -89,6 +89,7 @@ curl -s localhost:7878/v1/write -H 'content-type: application/json' -H 'x-chrono
 | `similar` | 1 | 意味・時間・空間・実体重複・作品・グラフ距離・ランクの多特徴類似 |
 | `expand_claims` | 1 | Level 2: 述語ごとの優先値・異説・否定・履歴・被参照・同一性候補 |
 | `get_acquisition` | 1 | Level 3: 出典・取得（acquired_at）・抽出（モデル・版・スパン）・スナップショット（ライセンスと出典の可視性で制御。`snapshot_offset` / `snapshot_length` で全文をページ取得） |
+| `history_changes` / `history_missing` / `history_export` | 1 | 別の chronotope との会話履歴の同期（[会話履歴の同期](#会話履歴の同期)） |
 | `history_search` / `history_get` / `history_context` / `history_conversations` | 1 | 会話履歴の検索 / 原文と関連イベント / 前後の記録 / 会話の一覧（[会話履歴](#会話履歴)） |
 | `temporal_relation` | 1 | 2 つの出来事のあり得る Allen 関係。時間軸が違えば `comparable: false` |
 | `timeline` | 1 | 時間軸ごとの年表と、絶対時刻の無い出来事の部分順序 |
@@ -163,6 +164,23 @@ curl -s localhost:7878/v1/query -H 'content-type: application/json' -H 'x-chrono
 本文の索引はコミットと同時に更新するため、記録直後の検索にも索引の遅れはありません。UTF-8 でない本文や鍵を破棄した本文は
 本文検索の対象外で、その件数を `not_text_searchable` と警告で返します。検索で見つからなかったことは、その発言が無かったことを意味しません。
 CJK・英数字とも文字 bigram で候補を絞ってから原文で照合するので、語の途中から始まる検索語も取りこぼしません（1 文字だけの語は全件を照合）。
+
+### 会話履歴の同期
+
+別々のデータを持つ 2 つの chronotope（アプリの中で動かすものとサーバーなど）で、会話履歴を同じ内容にできます。
+イベントは追記だけで、ID は記録する側が決めるため、互いに足りない分を `record_events` で送れば合流します。
+オフラインの間は手元だけに記録し、つながったときに同期する使い方ができます。
+
+| op | 内容 |
+|---|---|
+| `history_changes` | `cursor` より後に、この chronotope へ記録された自分のイベントの ID を `limit` 件（既定 1000、最大 5000）まで返す。順序は受信時刻ではなく記録された順なので、オフラインだった端末が古い時刻のイベントを後から送っても取りこぼさない。データを作り直した chronotope に古いカーソルを渡すと、先頭から返して `reset: true` にする |
+| `history_missing` | 渡した ID（最大 5000 件）のうち、まだ記録されていないもの |
+| `history_export` | 渡した ID のイベントを、`record_events` にそのまま渡せる形で返す。大きさ（4 MiB が目安）か時間の上限で途中までなら `next` が続きの位置。暗号化した原文などの渡せないイベントは `withheld` に理由を返す |
+
+対象は呼び出し元（委任されていれば委任元）の履歴だけです。別のプログラムに組み込むときは、これらを使って両方向に同期する
+`chronotope_server::sync::sync` を使えます。通信は `Peer` を実装して渡し、進んだ位置（`SyncState`）は呼び出し側が保存します。
+同じ会話の同じ記録順に別のイベントがある場合は、そのイベントだけを飛ばして結果の `skipped` に入れ、どちらの側にも元のまま残します。
+会話履歴以外（主張・記事・観測値など）は、ID を記録先が決めるため同期しません。
 
 ## テキストからの取り込み
 

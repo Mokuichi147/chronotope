@@ -10,6 +10,7 @@ mod history;
 mod ops;
 mod render;
 mod search;
+mod transfer;
 
 use crate::facts::Facts;
 use crate::kb::{Freshness, KnowledgeBase};
@@ -292,6 +293,21 @@ pub enum QueryOp {
         #[serde(default)]
         calendar: Option<String>,
     },
+    /// 前回の `cursor` より後に記録された自分のイベントの ID（別の KB との同期用）。
+    HistoryChanges {
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// 渡した ID のうち、まだ記録されていないイベント（別の KB との同期用）。
+    HistoryMissing {
+        events: Vec<String>,
+    },
+    /// イベントを `record_events` に渡せる形で取り出す（別の KB との同期用）。
+    HistoryExport {
+        events: Vec<String>,
+    },
     TemporalRelation {
         a: String,
         b: String,
@@ -537,6 +553,9 @@ impl KnowledgeBase {
             QueryOp::HistoryConversations { owner, limit, calendar } => {
                 history::conversations(&ctx, &history::TimeDisplay::new(&ctx, calendar.as_deref())?, owner.as_deref(), limit.unwrap_or(50))?
             }
+            QueryOp::HistoryChanges { cursor, limit } => transfer::changes(&ctx, cursor.as_deref(), limit.unwrap_or(1000)),
+            QueryOp::HistoryMissing { events } => transfer::missing(&ctx, events)?,
+            QueryOp::HistoryExport { events } => transfer::export(&ctx, events)?,
             QueryOp::TemporalRelation { a, b } => ops::temporal_relation(&ctx, branch, a, b)?,
             QueryOp::Timeline { entity, work, place, types, limit } => {
                 ops::timeline(&ctx, branch, entity.as_deref(), work.as_deref(), place.as_deref(), types, limit.unwrap_or(50))?
