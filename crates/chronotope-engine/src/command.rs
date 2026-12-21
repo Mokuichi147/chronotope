@@ -136,6 +136,14 @@ pub enum Command {
     RecordEvent {
         event: ConversationEvent,
     },
+    /// 所有者の会話を消し、以後その会話 ID への記録を断る。`acquisitions` はその会話のイベントの取得記録
+    /// （まだ何も記録されていない会話なら空）。
+    /// 原文のスナップショットは、この Revision を書いたプロセスが消してある（適用・再生では消さない）。
+    EraseConversations {
+        owner: String,
+        conversations: Vec<String>,
+        acquisitions: Vec<AcquisitionId>,
+    },
 }
 
 impl Command {
@@ -172,6 +180,7 @@ impl Command {
             Command::CreateKey { .. } => "create_key",
             Command::ShredKey { .. } => "shred_key",
             Command::RecordEvent { .. } => "record_event",
+            Command::EraseConversations { .. } => "erase_conversations",
         }
     }
 }

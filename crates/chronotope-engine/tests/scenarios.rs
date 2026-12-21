@@ -1220,3 +1220,112 @@ fn processes_share_one_directory() {
     assert_eq!(text(&kb, "e3"), "鍵で守る本文");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// 保存先に残っている原文（一時ファイルを除く、平文のオブジェクト）。
+fn stored_objects(dir: &std::path::Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir.join("objects"))
+        .unwrap()
+        .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+        .map(|f| String::from_utf8(std::fs::read(f.unwrap().path()).unwrap()).unwrap())
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn erased_conversations_leave_no_text_behind() {
+    let dir = std::env::temp_dir().join(format!("chronotope-erase-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (alice, bob) = (Principal::delegated("ano", "alice"), Principal::delegated("ano", "bob"));
+    let mut a = KnowledgeBase::open(&dir, KbConfig::default()).unwrap();
+    let mut b = KnowledgeBase::open(&dir, KbConfig::default()).unwrap();
+    let mut call = event("c1-3", "c1", 3, "tool_call", "model", "{\"path\":\"秘密\"}");
+    call["call_id"] = json!("call-1");
+    let mut fix = event("c1-4", "c1", 4, "message", "human", "訂正した依頼");
+    fix["supersedes"] = json!("c1-1");
+    record(
+        &mut a,
+        &alice,
+        vec![event("c1-1", "c1", 1, "message", "human", "消したい依頼"), event("c1-2", "c1", 2, "other", "runtime", "ターンが完了しました"), call, fix],
+    );
+    // ほかの会話・ほかの所有者にも、同じ内容の原文がある。
+    record(&mut a, &alice, vec![event("c2-1", "c2", 1, "message", "human", "残す依頼"), event("c2-2", "c2", 2, "other", "runtime", "ターンが完了しました")]);
+    record(&mut a, &bob, vec![event("b1", "c1", 1, "message", "human", "別の人の依頼")]);
+    b.refresh().unwrap();
+
+    // 匿名では消せず、ほかの所有者の会話には触れない。
+    let erase = json!({ "op": "erase_conversations", "conversations": ["c1"] });
+    assert_eq!(w_err(&mut a, &Principal::anonymous(), erase.clone()).code(), "forbidden");
+    let r = w(&mut a, &Principal::delegated("ano", "carol"), erase.clone());
+    assert_eq!(r["erased"], 0);
+
+    let r = w(&mut a, &alice, json!({ "op": "erase_conversations", "conversations": ["c1", "unknown"] }));
+    assert_eq!(r["owner"], "alice");
+    assert_eq!(r["erased"], 4);
+    assert_eq!(r["conversations"], json!([{ "conversation": "c1", "erased_events": 4 }, { "conversation": "unknown", "erased_events": 0 }]));
+    // 原文は、ほかの会話も使っているものだけが残る。
+    assert_eq!(stored_objects(&dir), ["ターンが完了しました", "別の人の依頼", "残す依頼"]);
+    // 再送しても同じ結果になり、Revision は増えない。
+    let again = w(&mut a, &alice, erase.clone());
+    assert_eq!((&again["erased"], &again["revision"]), (&json!(0), &r["revision"]));
+
+    b.refresh().unwrap();
+    let c = KnowledgeBase::open(&dir, KbConfig::default()).unwrap();
+    for (name, kb) in [("the process that erased", &a), ("another process", &b), ("after a restart", &c)] {
+        let search = |body: Value| hq(kb, &alice, body)["events"].as_array().unwrap().iter().map(|e| e["event_id"].clone()).collect::<Vec<_>>();
+        assert!(search(json!({ "op": "history_search", "text": "消したい" })).is_empty(), "{name}");
+        assert_eq!(search(json!({ "op": "history_search", "order": "oldest" })), ["c2-1", "c2-2"], "{name}");
+        let list = hq(kb, &alice, json!({ "op": "history_conversations" }));
+        assert_eq!((&list["total"], &list["conversations"][0]["conversation"]), (&json!(1), &json!("c2")), "{name}");
+        for body in
+            [json!({ "op": "history_get", "event": "c1-1", "budget_ms": 100 }), json!({ "op": "history_context", "conversation": "c1", "budget_ms": 100 })]
+        {
+            assert_eq!(kb.query_json(&alice, &body.to_string()).unwrap_err().code(), "not_found", "{name}");
+        }
+        assert_eq!(hq(kb, &alice, json!({ "op": "history_get", "event": "c2-2" }))["content"]["text"], "ターンが完了しました", "{name}");
+        assert_eq!(hq(kb, &bob, json!({ "op": "history_get", "event": "b1" }))["content"]["text"], "別の人の依頼", "{name}");
+        assert_eq!(kb.history().len(), 3, "{name}");
+        assert_eq!(kb.store().acquisitions.len(), 3, "{name}");
+        assert_eq!(kb.store().sources.len(), 2, "{name}");
+    }
+
+    // 遅れて届いたイベントで、消した会話は戻らない。記録より先に消した会話も同じ。原文も保存しない。
+    let mut c = c;
+    for kb in [&mut a, &mut b, &mut c] {
+        for conv in ["c1", "unknown"] {
+            let late = event("late", conv, 9, "message", "human", "遅れて届いた依頼");
+            assert_eq!(w_err(kb, &alice, json!({ "op": "record_events", "events": [late] })).code(), "conflict");
+        }
+    }
+    assert_eq!(stored_objects(&dir), ["ターンが完了しました", "別の人の依頼", "残す依頼"]);
+    // ほかの所有者の同じ ID の会話は、そのまま続けられる。
+    record(&mut b, &bob, vec![event("b2", "c1", 2, "message", "human", "別の人の続き")]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn erasing_a_conversation_keeps_the_claims_drawn_from_it() {
+    let mut kb = kb();
+    let alice = user("alice");
+    let r = record(&mut kb, &alice, vec![event("e1", "c1", 1, "message", "human", "花火大会は来週です")]);
+    let acq = r["events"][0]["acquisition"].clone();
+    let subject = create(&mut kb, &["Event"], "花火大会");
+    let claim = w(
+        &mut kb,
+        &alice,
+        json!({ "op": "propose_assertion", "subject": subject, "predicate": "occurred_at", "object": { "time": "2026-08-01" },
+                "evidence": [{ "acquisition": acq, "derivation": { "extractor": "test" } }] }),
+    );
+    // 鍵で守ったイベントを消した後に鍵を破棄しても、消えたイベントは戻らない。
+    let key = w(&mut kb, &alice, json!({ "op": "create_key" }))["key_id"].clone();
+    let mut secret = event("s1", "c2", 1, "message", "human", "鍵で守る本文");
+    secret["encrypt_with"] = key.clone();
+    record(&mut kb, &alice, vec![secret]);
+    assert_eq!(w(&mut kb, &alice, json!({ "op": "erase_conversations", "conversations": ["c1", "c2"] }))["erased"], 2);
+    w(&mut kb, &curator(), json!({ "op": "shred_key", "key_id": key }));
+    kb.materialize_all().unwrap();
+    assert!(kb.history().is_empty());
+    let got = hq(&kb, &alice, json!({ "op": "get_acquisition", "assertion": claim["id"] }));
+    assert_eq!(got["evidence"], json!([]));
+    assert!(kb.store().derivations.is_empty());
+}

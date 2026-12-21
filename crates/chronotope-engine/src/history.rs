@@ -9,7 +9,7 @@ use crate::text::{TextIndex, gram_tokens};
 use chronotope_core::KeyId;
 use chronotope_core::model::ConversationEvent;
 use roaring::RoaringBitmap;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 本文を索引できなかった理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +34,9 @@ pub type ConversationKey = (String, String);
 
 #[derive(Default)]
 pub struct HistoryStore {
-    events: Vec<ConversationEvent>,
+    /// 番号は索引と検索の続き（cursor）が指すので、消した会話のイベントは詰めずに None にする。
+    events: Vec<Option<ConversationEvent>>,
+    live: usize,
     by_event: HashMap<(String, String), u32>,
     by_owner: HashMap<String, RoaringBitmap>,
     by_conversation: HashMap<ConversationKey, BTreeMap<u64, u32>>,
@@ -45,23 +47,25 @@ pub struct HistoryStore {
     by_key: HashMap<KeyId, Vec<u32>>,
     text: TextIndex,
     unindexed: HashMap<u32, Unindexed>,
+    /// 消した会話。遅れて届いたイベントで会話が戻らないよう、以後の記録を断るために覚える。
+    erased: HashSet<ConversationKey>,
 }
 
 impl HistoryStore {
     pub fn len(&self) -> usize {
-        self.events.len()
+        self.live
     }
 
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
+        self.live == 0
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &ConversationEvent> {
-        self.events.iter()
+        self.events.iter().flatten()
     }
 
     pub fn get(&self, doc: u32) -> Option<&ConversationEvent> {
-        self.events.get(doc as usize)
+        self.events.get(doc as usize)?.as_ref()
     }
 
     pub fn doc(&self, owner: &str, event_id: &str) -> Option<u32> {
@@ -132,8 +136,51 @@ impl HistoryStore {
                 self.unindexed.insert(doc, why);
             }
         }
-        self.events.push(ev);
+        self.events.push(Some(ev));
+        self.live += 1;
         doc
+    }
+
+    pub fn is_erased(&self, owner: &str, conversation: &str) -> bool {
+        self.erased.contains(&(owner.to_string(), conversation.to_string()))
+    }
+
+    /// 会話のイベントを、すべての索引から消し、消した会話として覚える。
+    pub fn erase(&mut self, owner: &str, conversation: &str) {
+        fn unlist<K: std::hash::Hash + Eq>(index: &mut HashMap<K, Vec<u32>>, key: K, doc: u32) {
+            if let Some(docs) = index.get_mut(&key) {
+                docs.retain(|d| *d != doc);
+                if docs.is_empty() {
+                    index.remove(&key);
+                }
+            }
+        }
+        let key = (owner.to_string(), conversation.to_string());
+        let docs = self.by_conversation.remove(&key);
+        self.erased.insert(key);
+        let Some(docs) = docs else { return };
+        for doc in docs.into_values() {
+            let Some(ev) = self.events.get_mut(doc as usize).and_then(Option::take) else { continue };
+            self.live -= 1;
+            self.by_event.remove(&(ev.owner.clone(), ev.event_id));
+            if let Some(b) = self.by_owner.get_mut(owner) {
+                b.remove(doc);
+            }
+            if let Some(c) = ev.fields.call_id {
+                unlist(&mut self.by_call, (ev.owner.clone(), ev.fields.conversation, c), doc);
+            }
+            if let Some(s) = ev.fields.supersedes {
+                unlist(&mut self.superseded_by, (ev.owner, s), doc);
+            }
+            self.text.remove(doc);
+            self.unindexed.remove(&doc);
+        }
+        // 消したイベントの鍵が後で破棄されても、消えた番号を索引へ戻さない。
+        let events = &self.events;
+        self.by_key.retain(|_, docs| {
+            docs.retain(|d| events[*d as usize].is_some());
+            !docs.is_empty()
+        });
     }
 
     /// 鍵の破棄に合わせて、その鍵で暗号化した本文を索引から外す。

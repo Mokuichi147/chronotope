@@ -214,6 +214,40 @@ impl CanonicalStore {
         a.evidence.iter().filter_map(|e| self.acquisitions.get(&e.acquisition)).map(|q| q.acquired_at).min().unwrap_or(a.created_at)
     }
 
+    /// 取得記録と、それを根拠とする参照を消す。取得記録が残らない Source も消す。
+    /// 主張そのものは残す（原文から分かったことは、会話とは別に撤回する）。
+    fn erase_acquisitions(&mut self, ids: &[AcquisitionId]) -> Touch {
+        let erased: HashSet<AcquisitionId> = ids.iter().copied().collect();
+        let sources: HashSet<SourceId> = ids.iter().filter_map(|id| self.acquisitions.remove(id)).map(|a| a.source).collect();
+        for id in sources {
+            if let Some(rest) = self.acquisitions_by_source.get_mut(&id) {
+                rest.retain(|a| !erased.contains(a));
+                if !rest.is_empty() {
+                    continue;
+                }
+            }
+            self.acquisitions_by_source.remove(&id);
+            let Some(source) = self.sources.remove(&id) else { continue };
+            self.source_by_locator.remove(&source.lookup_key());
+            if let Some(of) = source.resource.and_then(|r| self.sources_by_resource.get_mut(&r)) {
+                of.retain(|s| *s != id);
+            }
+        }
+        self.derivations.retain(|_, d| !erased.contains(&d.acquisition));
+        let mut touched = false;
+        for a in self.assertions.values_mut() {
+            let before = a.evidence.len();
+            a.evidence.retain(|e| !erased.contains(&e.acquisition));
+            touched |= a.evidence.len() != before;
+        }
+        if touched {
+            let derivations = &self.derivations;
+            self.by_derivation.retain(|d, _| derivations.contains_key(d));
+        }
+        // 根拠が減ると、独立した出典の数や相対表現の基準時刻が変わる。
+        Touch { global: touched, ..Default::default() }
+    }
+
     fn assertion_touch(&self, a: &Assertion) -> Touch {
         let role = self.predicates.get(&a.predicate).map(|p| p.role);
         let mut resources = vec![a.subject];
@@ -424,6 +458,7 @@ impl CanonicalStore {
                 // 暗号化値を含む Projection（要約）を作り直す。
                 Touch { global: true, ..Default::default() }
             }
+            Command::EraseConversations { acquisitions, .. } => self.erase_acquisitions(acquisitions),
             Command::AddObservation { .. }
             | Command::AddTrajectory { .. }
             | Command::AddTableRows { .. }

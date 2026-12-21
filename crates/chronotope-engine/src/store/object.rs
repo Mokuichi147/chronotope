@@ -15,6 +15,8 @@ pub trait ObjectStore: Send + Sync {
     fn put(&self, bytes: &[u8]) -> Result<(ContentHash, bool)>;
     fn get(&self, hash: &ContentHash) -> Result<Option<Vec<u8>>>;
     fn contains(&self, hash: &ContentHash) -> bool;
+    /// 消す。無ければ何もしない。同じ内容を参照する取得記録が残っていないことは、呼び出し側が確かめる。
+    fn delete(&self, hash: &ContentHash) -> Result<()>;
 }
 
 #[derive(Default)]
@@ -37,6 +39,10 @@ impl ObjectStore for MemoryObjectStore {
     }
     fn contains(&self, hash: &ContentHash) -> bool {
         self.objects.read().contains_key(hash)
+    }
+    fn delete(&self, hash: &ContentHash) -> Result<()> {
+        self.objects.write().remove(hash);
+        Ok(())
     }
 }
 
@@ -102,5 +108,19 @@ impl ObjectStore for FsObjectStore {
     }
     fn contains(&self, hash: &ContentHash) -> bool {
         self.path(hash).map(|p| p.exists()).unwrap_or(false)
+    }
+    fn delete(&self, hash: &ContentHash) -> Result<()> {
+        let path = self.path(hash)?;
+        let io = |e: std::io::Error| Error::Storage(e.to_string());
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io(e)),
+        }
+        if self.fsync {
+            let dir = path.parent().expect("object path has a parent");
+            std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+        }
+        Ok(())
     }
 }
