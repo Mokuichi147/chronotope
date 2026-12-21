@@ -105,7 +105,7 @@ curl -s localhost:7878/v1/write -H 'content-type: application/json' -H 'x-chrono
 ### 書き込み操作（`op`）
 
 `propose_assertion` / `retract_assertion` / `supersede_assertion` / `dispute_assertion` / `merge_identity` /
-`link_source` / `record_event` / `record_events` / `add_evidence` / `add_observation` / `add_trajectory` / `propose_predicate` / `propose_type` /
+`link_source` / `record_event` / `record_events` / `erase_conversations` / `add_evidence` / `add_observation` / `add_trajectory` / `propose_predicate` / `propose_type` /
 `create_resource` / `update_resource` / `create_branch` / `define_sequence` / `define_table` / `add_table_rows` /
 `link_row` / `set_embedding` / `create_key`、キュレーター専用の `accept_assertion` / `verify_assertion` /
 `decide_merge` / `accept_predicate` / `define_calendar` / `define_frame` / `define_license` / `set_rank_policy` /
@@ -168,7 +168,7 @@ CJK・英数字とも文字 bigram で候補を絞ってから原文で照合す
 ### 会話履歴の同期
 
 別々のデータを持つ 2 つの chronotope（アプリの中で動かすものとサーバーなど）で、会話履歴を同じ内容にできます。
-イベントは追記だけで、ID は記録する側が決めるため、互いに足りない分を `record_events` で送れば合流します。
+イベントは（会話ごと消すほかは）追記だけで、ID は記録する側が決めるため、互いに足りない分を `record_events` で送れば合流します。
 オフラインの間は手元だけに記録し、つながったときに同期する使い方ができます。
 
 | op | 内容 |
@@ -181,6 +181,22 @@ CJK・英数字とも文字 bigram で候補を絞ってから原文で照合す
 `chronotope_server::sync::sync` を使えます。通信は `Peer` を実装して渡し、進んだ位置（`SyncState`）は呼び出し側が保存します。
 同じ会話の同じ記録順に別のイベントがある場合は、そのイベントだけを飛ばして結果の `skipped` に入れ、どちらの側にも元のまま残します。
 会話履歴以外（主張・記事・観測値など）は、ID を記録先が決めるため同期しません。
+
+### 会話を消す
+
+`erase_conversations` は、呼び出し元（委任されていれば委任元）の会話を、原文ごと消します。
+
+```json
+{ "op": "erase_conversations", "conversations": ["c-1"] }
+```
+
+- 会話ごとに消したイベント数（`erased_events`）を返します。記録の無い会話は 0 件で、エラーにはしません（同じ要求を再送でき、その会話 ID も消したものとして扱います）。1 回に 1000 会話までです。
+- 会話のイベント・Source・取得記録・本文の索引と、原文のスナップショットのファイルを消します。同じ内容をほかの取得記録も参照しているスナップショットは残します。
+- その会話を根拠にした主張は残り、根拠の参照だけが外れます。主張も取り消すなら、別に `retract_assertion` を使います。
+- Revision ログは書き換えないので、イベントのメタデータ（会話 ID・時刻・種別・`metadata`・原文のハッシュなど）は `revisions.jsonl` に残ります。原文と違い、API からは読めません。
+- 消した会話 ID は、その所有者では再び使えません。遅れて届いた `record_event` / `record_events` は `conflict` になり、会話は戻りません。
+- 会話履歴の同期では、消した会話が相手から戻ることはありません（相手のイベントは `skipped` に入ります）。相手側の会話は消えないので、相手にも `erase_conversations` を送ります。
+- 同じディレクトリを共有するプロセスは、すべてこの操作に対応した版にします（以前の版は、この操作を含むログを読めません）。
 
 ## テキストからの取り込み
 
@@ -265,7 +281,7 @@ cargo run --release --bin chronotope -- ingest-text --data ./data --url https://
 | 9 時間の意味の分離 | event_time（occurred_at 等）/ valid_time / source_time / observed_at / acquired_at。`as_known_at` は acquired_at と状態変化の根拠時刻で判定 |
 | 10–11 Acquisition / Derivation | Source と Acquisition を分離（同 URL の再取得は別 Acquisition）。スナップショットは BLAKE3 の content-addressed Object Storage で自動重複排除。Derivation は抽出器・モデル・版・スキーマ版・スパン・確信度 |
 | 12 信頼度 | source_reliability / extraction_conf / corroboration / specificity / human_verified に分解。provenance_root で転載を同一出典として数える。`computed_rank` に方針 ID・版・計算時刻 |
-| 13 状態 | accepted / proposed / disputed / retracted / superseded と、別軸の肯定・否定。履歴を保持し削除しない |
+| 13 状態 | accepted / proposed / disputed / retracted / superseded と、別軸の肯定・否定。履歴を保持し削除しない（会話の原文だけは所有者が `erase_conversations` で消せる） |
 | 14–15 空間 | World → Region → Area → Place → Subplace の包含階層（located_in / contains / inside）、隣接・接続・近傍・方位・間・ポータル。SpatialReferenceFrame（WGS84 / 直交 / 格子 / 独自 / 座標なし、親へのアフィン変換）。比較不能な Frame 同士は距離を返さない |
 | 16 Event 間関係 | before / after / meets / overlaps / during / starts / finishes / simultaneous / part_of / causes / caused_by / alternative_of / same_as |
 | 17 Identity | aliases / external_ids / same_as / possibly_same_as / distinct_from。possibly_same_as は別 Resource のまま扱い、`merge_identity`（提案）→ キュレーター `decide_merge` → identity_redirect |
@@ -307,7 +323,7 @@ Search Projection には行単位 RLS を掛けていません。RLS の securit
 ## 現時点の制約と今後
 
 - Revision ログとスナップショットは既定で書き込みごとに fsync します（`serve --no-fsync` で省略）。スナップショットを
-  保存してからログを書くため、ログが存在しないオブジェクトを指すことはありません。クラッシュでログ末尾に残った書きかけの
+  保存してからログを書くため、`erase_conversations` で消したものを除き、ログが存在しないオブジェクトを指すことはありません。クラッシュでログ末尾に残った書きかけの
   Revision は起動時に切り捨てます（その Revision は呼び出し元には失敗として返っていたものです）。
 - 同じディレクトリを開いたプロセスは、それぞれが Canonical と索引をメモリに持ち、ほかのプロセスの Revision をログから読んで適用します。
   プロセスの数だけメモリを使い、書き込みは同時に 1 つずつです。ロックは OS のファイルロック（Unix の `flock`、Windows の `LockFileEx`）

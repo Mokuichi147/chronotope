@@ -20,7 +20,7 @@ use chronotope_core::vocab::keys;
 use chronotope_core::*;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 // ------------------------------------------------------------------ inputs
 
@@ -376,6 +376,10 @@ pub enum WriteRequest {
     RecordEvent(Box<EventInput>),
     RecordEvents {
         events: Vec<EventInput>,
+    },
+    /// 自分の会話を、原文ごと消す。
+    EraseConversations {
+        conversations: Vec<String>,
     },
     AddObservation {
         target: String,
@@ -997,6 +1001,7 @@ impl KnowledgeBase {
                 Ok(one)
             }
             WriteRequest::RecordEvents { events } => self.record_events(p, events, rev, batch),
+            WriteRequest::EraseConversations { conversations } => self.erase_conversations(p, conversations, rev, batch),
             WriteRequest::AddObservation { target, metric, observed_at, value, unit, acquisition, branch } => {
                 let target = self.resolve_ref_str(&target)?;
                 let branch = self.branch_or_main(&branch)?;
@@ -1374,6 +1379,9 @@ impl KnowledgeBase {
                 metadata: input.metadata.clone(),
             };
             let conv = input.conversation.clone();
+            if self.history.is_erased(&owner, &conv) {
+                return Err(Error::Conflict(format!("conversation `{conv}` was erased and takes no more events")));
+            }
 
             if let Some(existing) = self.history.event(&owner, &input.event_id) {
                 self.check_resend(existing, &fields, &bytes, &plain_hash)?;
@@ -1512,6 +1520,55 @@ impl KnowledgeBase {
             return Ok(out);
         }
         self.commit_batch(p, BranchId::main(), "record_events", rev, batch, out)
+    }
+
+    /// 所有者の会話を消し、以後その会話 ID への記録を断る。記録が無い会話は 0 件として返すので、同じ要求を再送できる。
+    /// 記録より先に届いた削除も効くよう、記録が無い会話も消した会話として残す。
+    ///
+    /// 原文のスナップショットは、ほかの取得記録が同じ内容を参照していなければ、Revision を書く前に消す。
+    /// 途中で落ちても、会話の一覧に残っているので、再送すれば続きから消せる（消したはずの原文が残ることは無い）。
+    fn erase_conversations(&mut self, p: &Principal, conversations: Vec<String>, rev: RevisionId, mut batch: Batch) -> Result<Json> {
+        const MAX_CONVERSATIONS: usize = 1000;
+        if p.is_anonymous() {
+            return Err(Error::forbidden("conversation events need an authenticated principal"));
+        }
+        if conversations.is_empty() || conversations.len() > MAX_CONVERSATIONS {
+            return Err(Error::invalid(format!("erase_conversations takes 1..={MAX_CONVERSATIONS} conversations")));
+        }
+        let owner = p.owner_id().to_string();
+        let mut results = Vec::with_capacity(conversations.len());
+        let mut found = BTreeSet::new();
+        let mut acquisitions = vec![];
+        for conv in conversations {
+            check_client_id("conversation", &conv)?;
+            let events = self.history.conversation(&owner, &conv).map_or(0, |m| m.len());
+            results.push(json!({ "conversation": conv, "erased_events": events }));
+            if !self.history.is_erased(&owner, &conv) && !found.contains(&conv) {
+                let docs = self.history.conversation(&owner, &conv).into_iter().flat_map(|m| m.values());
+                acquisitions.extend(docs.filter_map(|d| self.history.get(*d)).map(|e| e.acquisition));
+                found.insert(conv);
+            }
+        }
+        let out = json!({ "owner": owner, "conversations": results, "erased": acquisitions.len() });
+        if found.is_empty() {
+            // 消した後の再送。新しい Revision は作らない。
+            let mut out = out;
+            out["revision"] = json!(self.store.head_seq);
+            return Ok(out);
+        }
+        let erased: HashSet<AcquisitionId> = acquisitions.iter().copied().collect();
+        let hash = |a: &Acquisition| a.snapshot_ref.as_ref().map(|r| r.hash.clone());
+        let mut unused: HashSet<ContentHash> = acquisitions.iter().filter_map(|id| self.store.acquisitions.get(id)).filter_map(hash).collect();
+        for a in self.store.acquisitions.values().filter(|a| !erased.contains(&a.id)) {
+            if let Some(r) = &a.snapshot_ref {
+                unused.remove(&r.hash);
+            }
+        }
+        for h in &unused {
+            self.objects.delete(h)?;
+        }
+        batch.cmds.push(Command::EraseConversations { owner, conversations: found.into_iter().collect(), acquisitions });
+        self.commit_batch(p, BranchId::main(), "erase_conversations", rev, batch, out)
     }
 
     /// 記録済みのイベントと再送されたイベントが同じか。

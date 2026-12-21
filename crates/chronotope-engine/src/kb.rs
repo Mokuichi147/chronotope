@@ -325,6 +325,11 @@ impl KnowledgeBase {
                 let key = snapshot.and_then(|r| r.encrypted_with);
                 self.history.insert(event.clone(), content.as_deref().map_err(|e| *e), key);
             }
+            Command::EraseConversations { owner, conversations, .. } => {
+                for c in conversations {
+                    self.history.erase(owner, c);
+                }
+            }
             Command::AddObservation { observation } => self.columnar.observations.insert(observation.clone()),
             Command::AddTrajectory { trajectory } => {
                 let mut t = trajectory.clone();
